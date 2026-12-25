@@ -1,0 +1,213 @@
+name: Daily Buzz Video
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "40 10 * * *"
+jobs:
+  video:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg fonts-dejavu-core
+          pip install "edge-tts>=7.2,<8" requests
+      - name: Make video
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          PIXABAY_API_KEY: ${{ secrets.PIXABAY_API_KEY }}
+          MAKE_WEBHOOK_URL: ${{ secrets.MAKE_WEBHOOK_URL }}
+        run: |
+          cat > make.py <<'EOF'
+          import asyncio, json, os, re, subprocess, textwrap, time, requests, edge_tts
+          import xml.etree.ElementTree as ET
+
+          def fetch(url, **kw):
+              for n in range(4):
+                  try:
+                      r = requests.get(url, **kw)
+                      r.raise_for_status()
+                      return r
+                  except requests.RequestException as e:
+                      print("Fetch attempt", n + 1, "failed:", type(e).__name__)
+                      time.sleep(15 * (n + 1))
+              return None
+
+          rss = fetch("https://trends.google.com/trending/rss?geo=US", timeout=30)
+          items = ET.fromstring(rss.content).iter("item") if rss else []
+          topics = []
+          for item in items:
+              news = [e.text for e in item.iter() if e.tag.endswith("news_item_title")]
+              topics.append(f"{item.findtext('title')}: {' | '.join(news)}")
+
+          headlines = "\n".join(topics[:20])
+          prompt = ("Make a family-friendly YouTube Short for a US audience about ONE topic trending now in "
+                    "these US trends. Prefer the highest one listed that qualifies. Movies, TV, games, gadgets, "
+                    "sports results, science, nature and holidays are all fine. Skip politics, elections, war, "
+                    "death, crime, accidents, disasters, health, betting, and anyone's private life, family, "
+                    "body or rumours. Use only facts stated in the headlines. If nothing qualifies, share a "
+                    "well-established fun fact about space, nature or animals. Return JSON with keys: title "
+                    "(under 70 characters), script (English, 55 to 70 words, strong first line), searches "
+                    "(6 generic stock video search terms showing objects or places related to the script, "
+                    "never people).\n\n" + headlines)
+
+          def ask(prompt):
+              models = ["gemini-flash-latest", "gemini-3.5-flash-lite"] * 3
+              for n, model in enumerate(models):
+                  try:
+                      r = requests.post(
+                          f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+                          headers={"x-goog-api-key": os.environ["GEMINI_API_KEY"]},
+                          json={"contents": [{"parts": [{"text": prompt}]}],
+                                "generationConfig": {"responseMimeType": "application/json"}},
+                          timeout=120)
+                      r.raise_for_status()
+                      return json.loads(r.json()["candidates"][0]["content"]["parts"][0]["text"])
+                  except (requests.RequestException, KeyError, IndexError, ValueError) as e:
+                      print("Gemini attempt", n + 1, "failed:", e)
+                      time.sleep(30)
+              raise SystemExit("Gemini failed")
+
+          for attempt in range(4):
+              extra = "" if attempt < 2 else "\n\nIgnore the trends. Share a well-known nature or space fact."
+              data = ask(prompt + extra)
+              if not (isinstance(data, dict) and data.get("title") and data.get("script")
+                      and isinstance(data.get("searches"), list)):
+                  continue
+              data["searches"] = [str(q) for q in data["searches"]]
+              check = ask("Check this YouTube script strictly. Return JSON with key ok (boolean). ok is true "
+                          "only if every claim is supported by the headlines below or is well-established fact, "
+                          "and it has no rumour, private life, politics, death, crime or health claim.\n\n"
+                          + data["title"] + "\n" + data["script"] + "\n\nHeadlines:\n" + headlines)
+              if isinstance(check, dict) and check.get("ok") is True:
+                  break
+              print("Rejected script:", data)
+          else:
+              raise SystemExit("No safe script today")
+          print(data)
+
+          data["title"] = re.sub(r"[^\x20-\x7E]", "", data["title"]).strip()
+
+          def stamp(s):
+              ms = int(s * 1000)
+              return f"{ms//3600000:02}:{ms//60000%60:02}:{ms//1000%60:02},{ms%1000:03}"
+
+          async def speak(name):
+              words = []
+              voice = edge_tts.Communicate(data["script"], name, rate="+8%", boundary="WordBoundary")
+              with open("voice.mp3", "wb") as f:
+                  async for c in voice.stream():
+                      if c["type"] == "audio":
+                          f.write(c["data"])
+                      elif c["type"] == "WordBoundary":
+                          words.append((c["offset"] / 1e7, (c["offset"] + c["duration"]) / 1e7, c["text"]))
+              with open("subs.srt", "w") as f:
+                  for n, i in enumerate(range(0, len(words), 3), 1):
+                      g = words[i:i+3]
+                      f.write(f"{n}\n{stamp(g[0][0])} --> {stamp(g[-1][1])}\n{re.sub(r'[^A-Za-z0-9 ,.!?%$&-]', '', ' '.join(w[2] for w in g)).upper()}\n\n")
+
+          voices = ["en-US-AndrewMultilingualNeural", "en-US-GuyNeural",
+                    "en-US-ChristopherNeural", "en-US-JennyNeural"] * 2
+          for n, name in enumerate(voices):
+              try:
+                  asyncio.run(speak(name))
+                  break
+              except Exception as e:
+                  print("Voice attempt", n + 1, name, "failed:", e)
+                  time.sleep(20 * (n + 1))
+          else:
+              raise SystemExit("All voices failed")
+
+          def run(*a):
+              subprocess.run(["ffmpeg", "-y", "-loglevel", "error", *a], check=True)
+
+          length = float(subprocess.check_output(["ffprobe", "-v", "error", "-show_entries",
+                         "format=duration", "-of", "csv=p=0", "voice.mp3"]))
+          length = min(length + 0.5, 38)
+
+          BLOCKED = ["woman", "women", "girl", "bikini", "model", "sexy", "body", "swimsuit", "child",
+                     "kid", "baby", "boy", "man,", "people", "couple", "green screen", "chroma", "silhouette"]
+          links = []
+          pool = data["searches"] + ["space", "nature", "ocean waves", "technology"]
+          for i, q in enumerate(pool):
+              if len(links) == 6 or (i >= len(data["searches"]) and len(links) >= 4):
+                  break
+              r = fetch("https://pixabay.com/api/videos/", timeout=30, params={
+                  "key": os.environ["PIXABAY_API_KEY"], "q": q[:100], "safesearch": "true",
+                  "video_type": "film", "per_page": 30})
+              if r is None:
+                  continue
+              qw = [w.rstrip("s") for w in q.lower().split() if len(w) > 2]
+              hits = sorted(r.json()["hits"], key=lambda h: -sum(w in h.get("tags", "").lower() for w in qw))
+              for hit in hits:
+                  tags = hit.get("tags", "").lower()
+                  words = [w.rstrip("s") for w in q.lower().split() if len(w) > 2]
+                  if any(w in tags for w in BLOCKED) or not any(w in tags for w in words):
+                      continue
+                  url = hit["videos"]["medium"]["url"]
+                  if url and url not in links:
+                      links.append(url)
+                      break
+          if not links:
+              raise SystemExit("No video clips found")
+
+          good = []
+          for i, url in enumerate(links):
+              got = fetch(url, timeout=120)
+              if got is None:
+                  continue
+              with open(f"raw{i}.mp4", "wb") as clip:
+                  clip.write(got.content)
+              good.append(i)
+          if not good:
+              raise SystemExit("Clip download failed")
+          each = length / len(good)
+          with open("list.txt", "w") as f:
+              for i in good:
+                  run("-stream_loop", "-1", "-i", f"raw{i}.mp4", "-t", str(each), "-an", "-vf",
+                      "scale=792:1408:force_original_aspect_ratio=increase,"
+                      f"crop=720:1280:x='(iw-720)*min(t/{each},1)':y=(ih-1280)/2,fps=30,setsar=1,"
+                      "eq=contrast=1.06:saturation=1.15",
+                      "-c:v", "libx264", "-pix_fmt", "yuv420p", f"part{i}.mp4")
+                  f.write(f"file 'part{i}.mp4'\n")
+
+          lines = textwrap.wrap(data["title"].upper(), 22)[:3]
+          font = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+          draw = ""
+          for i, line in enumerate(lines):
+              with open(f"hook{i}.txt", "w") as f:
+                  f.write(line)
+              draw += (f",drawtext=fontfile={font}:textfile=hook{i}.txt:expansion=none:fontsize=42:"
+                       f"fontcolor=white:box=1:boxcolor=black@0.6:boxborderw=16:x=(w-text_w)/2:"
+                       f"y={150 + i * 70}:enable='lt(t,3)'")
+          look = ("subtitles=subs.srt:force_style='FontName=DejaVu Sans,Bold=1,FontSize=18,"
+                  "PrimaryColour=&H0000FFFF,Outline=3,Shadow=1,Alignment=2,MarginV=80'" + draw)
+          run("-f", "concat", "-i", "list.txt", "-i", "voice.mp3", "-t", str(length), "-vf", look,
+              "-af", "loudnorm=I=-14:TP=-1.5:LRA=11", "-ar", "44100",
+              "-c:v", "libx264", "-pix_fmt", "yuv420p", "-b:v", "800k", "-maxrate", "900k",
+              "-bufsize", "1600k", "-c:a", "aac", "-b:a", "96k", "video.mp4")
+          with open("title.txt", "w") as f:
+              f.write(data["title"])
+
+          title = data["title"].replace("<", "").replace(">", "")[:95]
+          description = title + "\n\n#Shorts\nNarrated with an AI voice. Stock video: Pixabay."
+          with open("video.mp4", "rb") as f:
+              r = requests.post(os.environ["MAKE_WEBHOOK_URL"], timeout=120,
+                                files={"file": ("video.mp4", f, "video/mp4")},
+                                data={"title": title, "description": description})
+          r.raise_for_status()
+          print("Sent to Make")
+          EOF
+          for n in 1 2 3; do
+            python make.py && exit 0
+            echo "Run $n failed, waiting before retry"
+            sleep 300
+          done
+          exit 1
+      - uses: actions/upload-artifact@v6
+        with:
+          name: daily-buzz-video
+          path: |
+            video.mp4
+            title.txt
